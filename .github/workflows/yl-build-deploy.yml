@@ -1,0 +1,105 @@
+name: YL Build & Deploy (Cloud Run)
+permissions: {}
+
+# Build image Debian + PostgreSQL, push lên Artifact Registry, rồi cập nhật
+# image cho Cloud Run service (nếu service đã tồn tại).
+# Tag image: commit SHA, tag upstream gần nhất (vd 1.38.0) và latest.
+# Hạ tầng (AR, WIF, Cloud Run) nằm ở repo YangLongPH/vaultwarden-infra.
+#
+# Repository variables cần có:
+#   GCP_PROJECT_ID, GCP_REGION, GCP_WIF_PROVIDER, GCP_DEPLOYER_SA, CLOUD_RUN_SERVICE
+
+concurrency:
+  group: yl-build-deploy
+  cancel-in-progress: false
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-deploy:
+    name: Build & deploy
+    if: ${{ github.repository == 'YangLongPH/vaultwarden' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write # WIF
+    env:
+      IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/vaultwarden/server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Determine version
+        id: ver
+        run: |
+          set -euo pipefail
+          # Tag upstream (1.x.y) gần nhất mà commit hiện tại chứa.
+          base="$(git describe --tags --abbrev=0 --match '[1-2].[0-9]*.[0-9]*' 2>/dev/null || echo 0.0.0)"
+          echo "base=${base}" >> "$GITHUB_OUTPUT"
+          echo "full=$(git describe --tags --match '[1-2].[0-9]*.[0-9]*' --always)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Docker login Artifact Registry
+        run: gcloud auth configure-docker "${{ vars.GCP_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build & push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.debian
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            DB=postgresql
+            VW_VERSION=${{ steps.ver.outputs.full }}
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:${{ steps.ver.outputs.base }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.ver.outputs.full }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+
+      - name: Deploy Cloud Run
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          REGION: ${{ vars.GCP_REGION }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          if ! gcloud run services describe "$SERVICE" --region "$REGION" --project "$PROJECT" --format='value(name)' >/dev/null 2>&1; then
+            echo "::notice::Service $SERVICE chưa tồn tại, bỏ qua deploy (tạo bằng Terraform ở repo infra)."
+            exit 0
+          fi
+          # Chỉ đổi image, env/secret/volume do Terraform quản lý.
+          gcloud run services update "$SERVICE" --region "$REGION" --project "$PROJECT" \
+            --image "${IMAGE}@${DIGEST}" --quiet
