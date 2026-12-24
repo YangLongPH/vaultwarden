@@ -1,0 +1,82 @@
+name: YL Sync upstream
+permissions: {}
+
+# Hằng tuần đồng bộ dani-garcia/vaultwarden main + tag vào main của fork.
+# - Dùng merge (không rebase) để không phải force push main và giữ chữ ký GPG
+#   của các commit riêng của fork.
+# - Conflict -> huỷ merge, mở issue (không tự sửa, không force).
+# - Push bằng deploy key (secret SYNC_DEPLOY_KEY): GITHUB_TOKEN không được
+#   push thay đổi trong .github/workflows của upstream, và push bằng
+#   GITHUB_TOKEN không kích hoạt workflow build.
+
+on:
+  schedule:
+    - cron: "0 20 * * 0" # 03:00 thứ Hai giờ VN
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sync:
+    name: Merge upstream
+    if: ${{ github.repository == 'YangLongPH/vaultwarden' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write # Mở issue khi conflict
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+          persist-credentials: true
+
+      - name: Merge upstream/main
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/dani-garcia/vaultwarden.git
+          git fetch --tags upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Đã cập nhật, không có gì để merge."
+            echo "result=noop" >> "$GITHUB_OUTPUT"
+          elif git merge --no-edit upstream/main; then
+            echo "result=merged" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push
+        if: ${{ steps.merge.outputs.result != 'conflict' }}
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
+          git push origin --tags
+
+      - name: Open issue on conflict
+        if: ${{ steps.merge.outputs.result == 'conflict' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Sync upstream bị conflict"
+          if [ -n "$(gh issue list --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
+            echo "Issue đã mở sẵn, bỏ qua."
+          else
+            gh issue create --title "$title" --body "Merge \`upstream/main\` ($(git rev-parse --short upstream/main)) vào \`main\` bị conflict.
+
+          Xử lý tay: \`git fetch upstream && git merge upstream/main\`, sửa conflict, mở PR.
+
+          Run: $RUN_URL"
+          fi
+          exit 1
